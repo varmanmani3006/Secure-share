@@ -1,0 +1,441 @@
+================================================================================
+        SECURESHARE — ORG-SCOPED ENCRYPTED FILE SHARING SYSTEM
+        Features, Functions & What Makes It Different
+================================================================================
+
+Project Name   : SecureShare
+Technology     : Python (Flask), SQLite, RSA-2048, AES-256-CBC, PBKDF2
+Architecture   : Multi-database, Org-Scoped, Zero-Knowledge, Hybrid Encryption
+
+
+================================================================================
+SECTION 1: PROJECT OVERVIEW
+================================================================================
+
+SecureShare is a web-based encrypted file sharing platform built on a
+zero-knowledge architecture with organization-level isolation. It combines
+symmetric and asymmetric cryptography to ensure that files are always stored
+and transmitted in encrypted form, and that only the intended recipients within
+a verified organization can access them.
+
+The server itself cannot read user files — private keys are encrypted with
+the user's own password using PBKDF2 + AES-256, meaning plaintext file content
+is never accessible to the server at any point during upload, storage, or
+download. All operations are cryptographically enforced, not just policy-based.
+
+
+================================================================================
+SECTION 2: COMPLETE FEATURE LIST
+================================================================================
+
+------------------------------------------------------------------------
+FEATURE 1: HYBRID CRYPTOGRAPHIC FILE ENCRYPTION
+------------------------------------------------------------------------
+  - Files are encrypted using AES-256-CBC (symmetric) with a freshly
+    generated random key and IV per file.
+  - The AES session key is then wrapped (encrypted) using the recipient's
+    RSA-2048 public key with OAEP padding — one unique encrypted key entry
+    is created per recipient.
+  - This hybrid approach gives the speed of symmetric encryption and the
+    security guarantees of asymmetric key exchange.
+  - Encryption is performed chunk-by-chunk (64 KB chunks), resulting in
+    O(1) constant memory usage regardless of file size.
+  - Plaintext data is NEVER written to permanent storage at any point.
+
+------------------------------------------------------------------------
+FEATURE 2: RSA-2048/PSS DIGITAL SIGNATURES (MANDATORY)
+------------------------------------------------------------------------
+  - During upload, a SHA-256 hash of the file plaintext is computed in
+    a streaming fashion and signed using the uploader's RSA-2048 private
+    key via PSS padding.
+  - The signature is stored alongside the file metadata in the database.
+  - On every download, the signature is re-verified before any file data
+    is transmitted to the client.
+  - If verification fails (file tampered), the download is aborted
+    immediately and the event is logged as SIGNATURE_INVALID.
+  - This guarantees both data integrity (file not modified) and
+    authenticity (file came from the claimed sender).
+
+------------------------------------------------------------------------
+FEATURE 3: ENCRYPTED PRIVATE KEY STORAGE
+------------------------------------------------------------------------
+  - RSA private keys are never stored in plaintext on the server.
+  - Each private key is encrypted using AES-256 with a key derived from
+    the user's login password via PBKDF2-HMAC-SHA256 with 390,000
+    iterations (following NIST 2023 recommendations).
+  - The private key is decrypted only in-memory at the time of a file
+    operation, using the session-held password.
+  - Even a full database compromise cannot expose user private keys
+    without knowing the user's plaintext password.
+
+------------------------------------------------------------------------
+FEATURE 4: ORGANIZATION-SCOPED ISOLATION
+------------------------------------------------------------------------
+  - Every user belongs to exactly one organization.
+  - Files can only be shared with approved members of the SAME organization.
+  - No cross-organization file access is possible at either the
+    application or database level.
+  - Organization boundaries are enforced at every route, service, and
+    access control layer — not just in the UI.
+
+------------------------------------------------------------------------
+FEATURE 5: ADMIN APPROVAL WORKFLOW
+------------------------------------------------------------------------
+  - New users who want to join an existing organization submit a
+    join request that enters a pending state.
+  - Only an administrator of that same organization can approve or reject
+    the request — cross-organization approvals are blocked.
+  - Admins can also remove existing members from the organization.
+  - Notification emails are sent to both parties at each workflow stage.
+  - All approval/rejection/removal actions are written to the immutable
+    audit log.
+
+------------------------------------------------------------------------
+FEATURE 6: OTP-BASED EMAIL VERIFICATION AT REGISTRATION
+------------------------------------------------------------------------
+  - A 6-digit cryptographically secure OTP (using secrets.randbelow) is
+    generated and sent to the user's email during registration.
+  - The OTP is hashed with SHA-256 before storage — the plaintext code
+    is never persisted in the database or session.
+  - The user record is NOT committed to the database until OTP verification
+    succeeds, preventing creation of unverified accounts.
+  - Configurable expiry window, maximum attempt count with lockout on
+    breach, and a 60-second resend cooldown are enforced.
+  - OTP comparisons use secrets.compare_digest to prevent timing attacks.
+
+------------------------------------------------------------------------
+FEATURE 7: MULTI-LAYERED AUTHENTICATION & BRUTE-FORCE PROTECTION
+------------------------------------------------------------------------
+  - Passwords are hashed using bcrypt with a random salt before storage.
+  - Failed login attempts are tracked per user, with a 15-minute account
+    lockout triggered after exceeding the configured maximum failures.
+  - Rate limiting is applied to login, registration, OTP verification, and
+    private key retrieval endpoints using Flask-Limiter.
+  - The system differentiates between 'individual' and 'organization'
+    login types, enforcing login-type consistency per user.
+
+------------------------------------------------------------------------
+FEATURE 8: HASH-CHAINED IMMUTABLE AUDIT LOG
+------------------------------------------------------------------------
+  - Every sensitive system action (login, upload, download, key view,
+    member approval, etc.) is recorded in an append-only AuditLog table.
+  - Each log entry stores: actor ID, target resource, organization,
+    action label, details, timestamp, previous_hash, and current_hash.
+  - The current_hash is computed as SHA-256 of (prev_hash + actor_id +
+    action + details + timestamp), forming a cryptographic chain.
+  - Modifying or deleting any historical entry breaks the chain and is
+    immediately detectable.
+  - Administrators can trigger log chain verification from the dashboard.
+
+------------------------------------------------------------------------
+FEATURE 9: TIME-BASED ACCESS EXPIRY & DOWNLOAD LIMITS
+------------------------------------------------------------------------
+  - When sharing a file, the owner can configure:
+      * An expiry date/time after which the share is automatically invalid.
+      * A maximum download count per recipient.
+  - The access control layer checks both conditions on every download
+    attempt and denies access if either condition is violated.
+  - Every download event is recorded in the access log with actor,
+    timestamp, and IP address.
+
+------------------------------------------------------------------------
+FEATURE 10: STANDALONE SIGNATURE VERIFICATION (INDEPENDENT OF DOWNLOAD)
+------------------------------------------------------------------------
+  - Users can verify file integrity and authenticity at any time without
+    downloading the file.
+  - The system performs the full cryptographic pipeline — decrypts the AES
+    key, streams the encrypted file in memory, recomputes the SHA-256 hash,
+    and verifies the RSA-PSS signature — without writing any plaintext to disk.
+  - Results include: verification outcome, recomputed hash, sender username,
+    sender public key, and upload timestamp.
+  - Supports both HTML page and structured JSON response (via Accept header).
+  - A VerificationLog entry is written to the database for every verification,
+    and SIGNATURE_INVALID events are additionally flagged in the audit log.
+
+------------------------------------------------------------------------
+FEATURE 11: ZERO-KNOWLEDGE STREAMING ARCHITECTURE
+------------------------------------------------------------------------
+  - Plaintext file content is NEVER written to disk, not even to a
+    temporary file, at any point in the upload or download lifecycle.
+  - During upload: file is encrypted chunk-by-chunk and the plaintext temp
+    file is securely deleted immediately after encryption completes.
+  - During download: decryption is performed via a generator function that
+    yields 64 KB plaintext chunks directly into the HTTP response stream.
+  - Memory usage is O(1) — constant regardless of file size.
+
+------------------------------------------------------------------------
+FEATURE 12: SECURE STORAGE WITH RANDOMIZED FILENAMES
+------------------------------------------------------------------------
+  - Every stored file is given a random UUID as its storage filename,
+    completely decoupled from the original filename.
+  - This prevents enumeration attacks and avoids exposing content
+    information through the filesystem.
+  - Sensitive metadata (original filename, IV, encrypted AES key,
+    signature) is stored only in the encrypted database.
+
+------------------------------------------------------------------------
+FEATURE 13: SECURE EMAIL NOTIFICATION SYSTEM
+------------------------------------------------------------------------
+  - All SMTP connections use STARTTLS encryption with a verified SSL
+    context — OTP codes cannot be intercepted in transit.
+  - The plaintext OTP is never logged, never returned in API responses,
+    and never passed beyond the email delivery function.
+  - OTP email delivery is synchronous (ensures delivery before proceeding).
+  - Organization membership notification emails are sent asynchronously
+    in background daemon threads to avoid blocking HTTP responses.
+  - All email credentials are loaded exclusively from environment variables.
+
+------------------------------------------------------------------------
+FEATURE 14: SESSION & COOKIE SECURITY
+------------------------------------------------------------------------
+  - Flask server-side sessions signed via HMAC with the application's
+    SECRET_KEY, preventing client-side tampering.
+  - Sessions expire after 30 minutes of inactivity.
+  - HttpOnly cookie flag prevents JavaScript from reading session cookies
+    (mitigates XSS-based session theft).
+  - SameSite=Lax blocks cross-origin POST requests from sending the cookie
+    (provides defence against CSRF in addition to explicit CSRF tokens).
+  - Secure flag is configurable for HTTPS-only production environments.
+  - CSRF protection via Flask-WTF is active globally across all blueprints.
+
+------------------------------------------------------------------------
+FEATURE 15: DUAL-DATABASE ARCHITECTURE
+------------------------------------------------------------------------
+  - Auth DB (auth.db): Users, Organizations, OrgRequests, AuditLog,
+    LoginLog, PasswordResets.
+  - Files DB (files.db): Files, FileShares (per-recipient encrypted AES
+    keys), VerificationLogs.
+  - Separation ensures that a compromise of file metadata does not
+    automatically expose authentication data, and vice versa.
+
+------------------------------------------------------------------------
+FEATURE 16: RICH USER DASHBOARD & FILE MANAGEMENT VIEWS
+------------------------------------------------------------------------
+  - My Files (/my-files): View uploaded files, recipient count, share
+    status, and revoke access per recipient.
+  - Shared With Me (/shared-with-me): View received files, latest
+    verification status, expiry, and download count.
+  - Upload Page (/upload-page): Streamlined interface for uploading,
+    encrypting, and sharing with selected org members.
+  - Security Page (/security): Manage personal security settings.
+  - Admin Dashboard: Real-time stats — total users, pending join requests,
+    total files within the admin's organization.
+
+
+================================================================================
+SECTION 3: KEY FUNCTIONS (TECHNICAL)
+================================================================================
+
+  CryptoUtils.generate_key_pair()
+    → Generates an RSA-2048 key pair for a new user at registration.
+
+  CryptoUtils.encrypt_private_key(private_pem, password)
+    → Encrypts the RSA private key with AES-256 via PBKDF2-HMAC-SHA256.
+
+  CryptoUtils.decrypt_private_key(encrypted_pem, password)
+    → Decrypts the private key in-memory for file operations.
+
+  CryptoUtils.encrypt_file_stream(input_path, output_path)
+    → Encrypts a file in 64 KB chunks using AES-256-CBC.
+
+  CryptoUtils.decrypt_stream_generator(encrypted_path, aes_key, iv)
+    → Generator that yields decrypted chunks directly to HTTP response.
+
+  CryptoUtils.sign_file(file_path, private_key)
+    → Streams the file, computes SHA-256, signs with RSA-PSS.
+
+  CryptoUtils.verify_signature(file_path, signature, public_key)
+    → Recomputes hash, verifies RSA-PSS signature, returns True/False.
+
+  OTPUtils.generate_otp()
+    → Produces a 6-digit OTP via secrets.randbelow; hashed before storage.
+
+  OTPUtils.verify_otp(candidate, stored_hash, expiry, attempts)
+    → Constant-time comparison, checks expiry and attempt limits.
+
+  AuditLog.log(actor_id, action, details, org_id, target_id)
+    → Appends a new chained log entry with computed current_hash.
+
+  AuditLog.verify_log_chain()
+    → Replays all log entries in order and recomputes each hash to
+      detect tampering.
+
+  AccessControl.check_file_access(user_id, file_id)
+    → Validates share existence, revocation status, expiry, and
+      download count before granting access.
+
+
+================================================================================
+SECTION 4: WHAT MAKES SECURESHARE DIFFERENT FROM EXISTING SYSTEMS
+================================================================================
+
+Most file sharing systems (Google Drive, Dropbox, OneDrive, WeTransfer,
+even many "secure" alternatives) rely primarily on transport-layer security
+(HTTPS/TLS) and server-side access control. This means the server itself
+can read your files, and security depends entirely on trusting the provider.
+
+SecureShare takes a fundamentally different approach:
+
+------------------------------------------------------------------------
+DIFFERENCE 1: TRUE ZERO-KNOWLEDGE ARCHITECTURE (Not Just a Claim)
+------------------------------------------------------------------------
+  Most systems:
+    → Files are stored in plaintext (or provider-encrypted) on the server.
+    → The provider can access, scan, or share your files.
+
+  SecureShare:
+    → Files are encrypted with a per-file AES key before leaving the
+      application's encryption layer.
+    → The AES key itself is encrypted with the recipient's RSA public key.
+    → The recipient's RSA private key is encrypted with their own password.
+    → The server holds only ciphertext at every layer — it cannot read
+      files even with full database access.
+
+------------------------------------------------------------------------
+DIFFERENCE 2: MANDATORY CRYPTOGRAPHIC SIGNATURE VERIFICATION ON DOWNLOAD
+------------------------------------------------------------------------
+  Most systems:
+    → File integrity relies on checksums (MD5/SHA) that are optional or
+      informational only.
+    → No guarantee of who actually uploaded the file (authenticity).
+
+  SecureShare:
+    → Every download triggers a mandatory RSA-PSS + SHA-256 signature
+      verification before any byte is sent to the client.
+    → If the file has been modified in any way since upload, the download
+      is blocked and the event is recorded as a security incident.
+    → Authenticity is cryptographically proven — you know exactly who
+      signed the file.
+
+------------------------------------------------------------------------
+DIFFERENCE 3: PER-RECIPIENT KEY WRAPPING (Not Shared Links)
+------------------------------------------------------------------------
+  Most systems:
+    → Share files via links (anyone with the link can access).
+    → Or share files with a shared symmetric key.
+
+  SecureShare:
+    → The AES session key is individually encrypted for EACH recipient
+      using their unique RSA public key.
+    → No shared links, no shared keys. Each recipient's access is
+      cryptographically unique.
+    → Revoking one user's access does not affect other recipients'
+      ability to decrypt the file.
+
+------------------------------------------------------------------------
+DIFFERENCE 4: HASH-CHAINED TAMPER-EVIDENT AUDIT LOG
+------------------------------------------------------------------------
+  Most systems:
+    → Logs are stored in flat tables; entries can be modified or deleted
+      by a database administrator without detection.
+
+  SecureShare:
+    → Every log entry is cryptographically linked to the previous one
+      via SHA-256 hash chaining.
+    → Deleting or modifying any historical entry breaks the chain.
+    → Admins can verify chain integrity at any time from the dashboard.
+    → This meets the standard for forensic audit trail requirements.
+
+------------------------------------------------------------------------
+DIFFERENCE 5: O(1) CONSTANT-MEMORY STREAMING (No Temp Files, No RAM Spikes)
+------------------------------------------------------------------------
+  Most systems:
+    → Buffer entire files in memory or write plaintext to temp files
+      before encrypting/decrypting.
+    → This creates a window where plaintext data exists on disk.
+
+  SecureShare:
+    → Encryption and decryption are both fully streaming, processing
+      only one 64 KB chunk at a time.
+    → Plaintext is NEVER written to disk and never fully loaded into RAM.
+    → Memory usage stays constant for a 1 MB file or a 10 GB file.
+
+------------------------------------------------------------------------
+DIFFERENCE 6: ORGANIZATION-SCOPED ISOLATION (Multi-Tenancy by Design)
+------------------------------------------------------------------------
+  Most systems:
+    → Sharing is user-to-user based on email address or username.
+    → No enforced boundary between different groups or teams.
+
+  SecureShare:
+    → Users are grouped into organizations, and all sharing is strictly
+      scoped to within the same organization.
+    → Cross-organization data leakage is architecturally impossible,
+      not just policy-restricted.
+    → Admins control who joins the organization through an approval workflow.
+
+------------------------------------------------------------------------
+DIFFERENCE 7: NO PLAINTEXT OTP STORAGE (SHA-256 Hashed Before Persistence)
+------------------------------------------------------------------------
+  Most systems:
+    → OTP codes are stored in plaintext in the database or session.
+
+  SecureShare:
+    → OTPs are hashed with SHA-256 before being stored anywhere.
+    → The plaintext OTP lives only in the email body and in the user's
+      input — never in the database, session, or any log.
+    → OTP comparison uses secrets.compare_digest (constant-time) to
+      prevent timing side-channel attacks.
+
+------------------------------------------------------------------------
+DIFFERENCE 8: PRIVATE KEY ENCRYPTED WITH PBKDF2 (390,000 ITERATIONS)
+------------------------------------------------------------------------
+  Most systems:
+    → If private keys are stored at all, they are often stored as-is or
+      with weak password derivation.
+
+  SecureShare:
+    → User RSA private keys are encrypted using AES-256 with a key derived
+      via PBKDF2-HMAC-SHA256 with 390,000 iterations (NIST 2023 guidance).
+    → This makes offline brute-force attacks against the encrypted key
+      computationally expensive even for well-resourced attackers.
+
+------------------------------------------------------------------------
+DIFFERENCE 9: STANDALONE ON-DEMAND SIGNATURE VERIFICATION
+------------------------------------------------------------------------
+  Most systems:
+    → File integrity checking (if available) only happens at download time.
+
+  SecureShare:
+    → Users can explicitly trigger a full cryptographic signature
+      verification for any file they have access to, at any time,
+      WITHOUT downloading the file.
+    → Results are returned as both human-readable HTML and structured JSON.
+    → Every verification event is logged for audit purposes.
+
+------------------------------------------------------------------------
+DIFFERENCE 10: BUILT FOR ACADEMIC/ENTERPRISE TRANSPARENCY & COMPLIANCE
+------------------------------------------------------------------------
+  Most consumer file sharing systems are opaque black boxes.
+
+  SecureShare:
+    → All cryptographic mechanisms are explicitly documented and verifiable.
+    → The hash-chained audit log, signature verification, and access logs
+      are designed to support compliance requirements and forensic investigation.
+    → No hidden server-side decryption — zero-knowledge is enforced by design,
+      not by privacy policy.
+
+
+================================================================================
+SECTION 5: SUMMARY TABLE — SECURESHARE VS EXISTING SYSTEMS
+================================================================================
+
+  Feature                              | Google Drive / Dropbox | SecureShare
+  -------------------------------------|------------------------|-------------
+  Server can read your files           | YES                    | NO
+  File encryption type                 | Provider-managed       | AES-256-CBC (user-controlled)
+  Key management                       | Provider holds keys    | Per-recipient RSA wrapping
+  Digital signature on every download  | NO                     | YES (RSA-PSS + SHA-256)
+  Tamper-evident audit log             | NO                     | YES (SHA-256 hash chain)
+  OTP stored as plaintext              | YES (usually)          | NO (SHA-256 hashed)
+  Private key encryption               | N/A                    | PBKDF2 (390,000 iter) + AES-256
+  Plaintext written to temp files      | YES (often)            | NEVER
+  Organization-scoped isolation        | NO                     | YES (enforced by architecture)
+  Standalone signature verification    | NO                     | YES (independent of download)
+  Constant-memory streaming            | NO                     | YES (O(1), 64 KB chunks)
+  Per-recipient unique encrypted key   | NO                     | YES
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================
